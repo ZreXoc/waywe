@@ -37,8 +37,9 @@ waywe pl create favorites /path/to/a.mp4 /path/to/b.webm
 
 ```sh
 waywe defaults set --hwdec auto --mute true --fit cover --interval 1800 --shuffle true
+waywe defaults set --transition fade --fade-duration 0.4
 waywe defaults                       # 查看全局默认值
-waywe pl set favorites --interval 600
+waywe pl set favorites --interval 600 --transition none
 waywe pl set WE:playlist1 --interval 1800 --change-on-end false
 waywe pl set WE:playlist1 --volume 30
 ```
@@ -118,10 +119,16 @@ waywe mpv -s DP-2 --json '["set_property","pause",true]'
 | `--change-on-end` | 视频结束时立即切换 | interval 为 0 时 `true`，否则 `false` |
 | `--change-while-paused` | 暂停时继续计时、切换 | `false` |
 | `--start-first` | 随机播放时从原列表第一项开始 | `false` |
+| `--transition` | `none` 直接切换，`fade` 淡出再淡入 | `none` |
+| `--fade-duration` | 淡出、淡入合计时长，0–10 秒 | `0.4` |
 
 定时播放时，短视频循环到间隔结束，长视频到时间切换。`change-on-end=true` 会在视频结束时提前切换。暂停默认冻结剩余时间，手动切换重新计时。
 
+fade 通过黑色遮罩的透明度实现，既有亮度、对比度等画面设置继续生效。淡出、淡入各占配置时长的一半，加载下一段视频时保持黑场。淡入完成后开始下一项计时，同一视频循环重播沿用原有方式。
+
 `play`、`apply` 可通过 `--mpv-options 'profile=fast'` 设置额外的 mpv 渲染、音频选项。
+
+壁纸默认选项为 `stop-screensaver=no`、`resume-playback=no`、`save-position-on-quit=no`，可通过 `--mpv-options` 覆盖。IPC、循环、随机、idle、keep-open 和启动暂停选项由 waywe 管理。
 
 ## 配置与日志
 
@@ -131,13 +138,19 @@ waywe mpv -s DP-2 --json '["set_property","pause",true]'
 - 原生列表的相对视频路径以配置文件所在目录为基准。
 - 运行文件与日志：`$XDG_RUNTIME_DIR/waywe/`，每屏日志为 `屏幕名.log`。
 
+启动输出会显示日志路径。日志首条记录包含完整、经过 shell 转义的 mpvpaper 启动命令：
+
+```sh
+cat "$XDG_RUNTIME_DIR/waywe/DP-2.log"
+```
+
 ## 发布 Release
 
 推送与 `Cargo.toml` 版本一致的标签：
 
 ```sh
-git tag v0.9.2
-git push origin v0.9.2
+git tag v0.10.2
+git push origin v0.10.2
 ```
 
 CI 完成两个架构的构建后，自动创建 GitHub Release 并上传压缩包和校验文件。

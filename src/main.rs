@@ -1,5 +1,6 @@
 mod cli;
 mod config;
+mod fade;
 mod import;
 mod library;
 mod manager;
@@ -722,12 +723,18 @@ fn sessions(root: &Path) -> Result<Vec<String>> {
 fn ipc(socket: &Path, command: Value) -> Result<Value> {
     let mut stream =
         UnixStream::connect(socket).with_context(|| format!("connect {}", socket.display()))?;
-    stream.set_read_timeout(Some(Duration::from_secs(2)))?;
+    // Navigation waits for the configured fade and the bounded video load.
+    let timeout = Duration::from_secs(if manager::is_navigation_command(&command) {
+        20
+    } else {
+        2
+    });
+    stream.set_read_timeout(Some(timeout))?;
     stream.set_write_timeout(Some(Duration::from_secs(2)))?;
     serde_json::to_writer(&mut stream, &json!({"command": command, "request_id": 1}))?;
     stream.write_all(b"\n")?;
     let mut reader = BufReader::new(stream);
-    let deadline = Instant::now() + Duration::from_secs(3);
+    let deadline = Instant::now() + timeout + Duration::from_secs(1);
     loop {
         ensure!(Instant::now() < deadline, "mpv IPC response timed out");
         let mut line = String::new();

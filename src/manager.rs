@@ -1,5 +1,6 @@
 use std::{
     collections::{HashMap, VecDeque},
+    fmt::Write as _,
     fs::File,
     io::{self, BufRead, BufReader, Read, Write},
     os::unix::{
@@ -19,9 +20,40 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::{
-    config::Playback,
+    config::{Playback, Transition},
+    fade::Fade,
     scheduler::{Action, Scheduler},
 };
+
+// Session invariants: applied after user options and restored after mpvpaper initializes.
+const MANAGED_MPV_OPTIONS: &[(&str, &str)] = &[
+    ("idle", "yes"),
+    ("loop-file", "no"),
+    ("loop-playlist", "no"),
+    ("shuffle", "no"),
+    ("keep-open", "always"),
+    ("keep-open-pause", "no"),
+];
+
+// Reserved within this manager's libmpv client namespace.
+const FADE_OVERLAY_ID: i32 = 0x776179;
+
+fn fade_overlay(opacity: u8) -> Value {
+    if opacity == 0 {
+        return json!({
+            "name": "osd-overlay", "id": FADE_OVERLAY_ID,
+            "format": "none", "data": "",
+        });
+    }
+    json!({
+        "name": "osd-overlay", "id": FADE_OVERLAY_ID, "format": "ass-events",
+        "data": format!(
+            r"{{\an7\pos(0,0)\bord0\shad0\blur0\1c&H000000&\alpha&H{:02X}&\p1}}m 0 0 l 1000 0 l 1000 1000 l 0 1000{{\p0}}",
+            255 - opacity,
+        ),
+        "res_x": 1000, "res_y": 1000, "z": i32::MAX,
+    })
+}
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -80,6 +112,7 @@ enum Target {
     Load,
     Replay,
     PauseState(u64),
+    Mask(bool),
 }
 struct Pending {
     target: Target,
@@ -102,7 +135,24 @@ struct Session {
     at_eof: bool,
     replaying: bool,
     loading_since: Option<Instant>,
+    fade_duration: Duration,
+    fade: Option<Fade>,
     finished: bool,
+}
+
+fn write_command(writer: &mut impl Write, command: &Command) -> io::Result<()> {
+    writer.write_all(b"[waywe] command:")?;
+    for argument in std::iter::once(command.get_program()).chain(command.get_args()) {
+        writer.write_all(b" '")?;
+        for (index, part) in argument.to_string_lossy().split('\'').enumerate() {
+            if index > 0 {
+                writer.write_all(b"'\\''")?;
+            }
+            writer.write_all(part.as_bytes())?;
+        }
+        writer.write_all(b"'")?;
+    }
+    writer.write_all(b"\n")
 }
 
 pub fn run(spec_path: &Path) -> Result<()> {
@@ -126,15 +176,20 @@ pub fn run(spec_path: &Path) -> Result<()> {
         shuffle(&mut spec.items[usize::from(first)..])?;
     }
     let private = root.join(format!("{}.mpv.sock", spec.screen));
+    let fade_duration = if matches!(spec.playback.transition, Some(Transition::Fade)) {
+        Duration::from_secs_f64(spec.playback.fade_duration.unwrap_or(0.4))
+    } else {
+        Duration::ZERO
+    };
     let (mut options, interval, auto_pause) = spec.playback.options(&private)?;
     if let Some(extra) = &spec.mpv_options {
         options.push(' ');
         options.push_str(extra);
     }
-    options.push_str(&format!(
-        " input-ipc-server={} keep-open=always keep-open-pause=no idle=yes pause=no",
-        private.display()
-    ));
+    for (name, value) in MANAGED_MPV_OPTIONS {
+        write!(options, " {name}={value}")?;
+    }
+    write!(options, " pause=no input-ipc-server={}", private.display())?;
     let mut command = Command::new("mpvpaper");
     if auto_pause {
         command.arg("--auto-pause");
@@ -158,6 +213,7 @@ pub fn run(spec_path: &Path) -> Result<()> {
             Ok(())
         });
     }
+    write_command(&mut io::stderr().lock(), &command)?;
     let mut player = Player(
         command
             .spawn()
@@ -179,14 +235,7 @@ pub fn run(spec_path: &Path) -> Result<()> {
     }
     // mpvpaper overwrites idle during its initialization. Disable inherited or raw
     // native scheduling here; Rust is the only owner of playlist transitions.
-    for (name, value) in [
-        ("idle", "yes"),
-        ("loop-file", "no"),
-        ("loop-playlist", "no"),
-        ("shuffle", "no"),
-        ("keep-open", "always"),
-        ("keep-open-pause", "no"),
-    ] {
+    for (name, value) in MANAGED_MPV_OPTIONS {
         crate::ipc(&private, json!(["set_property", name, value]))?;
     }
     let writer = UnixStream::connect(&private)?;
@@ -216,6 +265,8 @@ pub fn run(spec_path: &Path) -> Result<()> {
         at_eof: false,
         replaying: false,
         loading_since: None,
+        fade_duration,
+        fade: None,
         finished: false,
     };
     session.scheduler.file_loaded(Instant::now());
@@ -223,9 +274,9 @@ pub fn run(spec_path: &Path) -> Result<()> {
     // before the supervisor finished connecting.
     session.send(&json!(["observe_property", 1, "eof-reached"]), None)?;
     session.send(&json!(["observe_property", 2, "pause"]), None)?;
-    session.send(&json!(["observe_property", 3, "loop-file"]), None)?;
-    session.send(&json!(["observe_property", 4, "loop-playlist"]), None)?;
-    session.send(&json!(["observe_property", 5, "keep-open-pause"]), None)?;
+    for (index, (name, _)) in MANAGED_MPV_OPTIONS.iter().enumerate() {
+        session.send(&json!(["observe_property", index + 3, name]), None)?;
+    }
     let result = session.event_loop(&mut player);
     let _ = session.send(&json!(["quit"]), None);
     let deadline = Instant::now() + Duration::from_millis(700);
@@ -326,6 +377,7 @@ impl Session {
     fn event_loop(&mut self, player: &mut Player) -> Result<()> {
         while !self.finished {
             let now = Instant::now();
+            self.animate(now)?;
             if !self.replaying {
                 if let Some(action) = self.scheduler.tick(now) {
                     self.execute(action)?;
@@ -346,6 +398,11 @@ impl Session {
                     .unwrap_or(Duration::from_secs(1))
                     .min(Duration::from_secs(1))
             };
+            let timeout = self
+                .fade
+                .as_ref()
+                .and_then(|fade| fade.wait(Instant::now()))
+                .map_or(timeout, |wait| wait.min(timeout));
             match self.receiver.recv_timeout(timeout) {
                 Ok(Event::Client(client)) => self.client(client)?,
                 Ok(Event::Mpv(message)) => self.mpv(message)?,
@@ -375,8 +432,11 @@ impl Session {
                     Target::Client(client) => {
                         client.reply(Err(anyhow::anyhow!("mpv command timed out")))
                     }
-                    Target::Load | Target::Replay => bail!("mpv playback transition timed out"),
+                    Target::Load | Target::Replay => {
+                        bail!("mpv playback transition timed out")
+                    }
                     Target::PauseState(_) => bail!("mpv pause query timed out"),
+                    Target::Mask(_) => bail!("mpv fade mask update timed out"),
                 }
             }
         }
@@ -386,12 +446,11 @@ impl Session {
     fn execute(&mut self, action: Action) -> Result<()> {
         match action {
             Action::Load(index) => {
-                self.at_eof = false;
-                self.loading_since = Some(Instant::now());
-                self.send(
-                    &json!(["loadfile", self.items[index], "replace"]),
-                    Some(Target::Load),
-                )?;
+                if self.fade_duration.is_zero() {
+                    self.load_file(index)?;
+                } else {
+                    self.fade = Some(Fade::new(index, self.fade_duration, Instant::now()));
+                }
             }
             Action::Replay => {
                 self.replaying = true;
@@ -402,6 +461,45 @@ impl Session {
                 if let Some(client) = self.active_navigation.take() {
                     client.reply(Ok(Value::Null));
                 }
+            }
+        }
+        Ok(())
+    }
+
+    fn load_file(&mut self, index: usize) -> Result<()> {
+        self.at_eof = false;
+        self.loading_since = Some(Instant::now());
+        self.send(
+            &json!(["loadfile", self.items[index], "replace"]),
+            Some(Target::Load),
+        )
+    }
+
+    fn animate(&mut self, now: Instant) -> Result<()> {
+        if let Some(frame) = self.fade.as_mut().and_then(|fade| fade.tick(now)) {
+            self.send(
+                &fade_overlay(frame.opacity),
+                Some(Target::Mask(frame.complete)),
+            )?;
+            if let Some(index) = frame.load {
+                self.load_file(index)?;
+            }
+            if frame.complete {
+                self.fade = None;
+            }
+        }
+        Ok(())
+    }
+
+    fn complete_load(&mut self, now: Instant) -> Result<()> {
+        self.scheduler.file_loaded(now);
+        self.loading_since = None;
+        if let Some(client) = self.active_navigation.take() {
+            client.reply(Ok(Value::Null));
+        }
+        if self.at_eof {
+            if let Some(action) = self.scheduler.eof(now) {
+                self.execute(action)?;
             }
         }
         Ok(())
@@ -420,6 +518,12 @@ impl Session {
                         }
                     }
                     Target::Load => ensure!(success, "load video: {}", message["error"]),
+                    Target::Mask(complete) => {
+                        ensure!(success, "update fade mask: {}", message["error"]);
+                        if complete {
+                            self.complete_load(Instant::now())?;
+                        }
+                    }
                     Target::Replay => {
                         ensure!(success, "restart video: {}", message["error"]);
                         self.replaying = false;
@@ -459,8 +563,6 @@ impl Session {
         }
         match message["event"].as_str() {
             Some("file-loaded") if self.scheduler.loading() => {
-                self.scheduler.file_loaded(Instant::now());
-                self.loading_since = None;
                 self.at_eof = false;
                 self.pause_epoch += 1;
                 self.send(
@@ -471,8 +573,16 @@ impl Session {
                     ]),
                     None,
                 )?;
-                if let Some(client) = self.active_navigation.take() {
-                    client.reply(Ok(Value::Null));
+                if self.fade.is_none() {
+                    self.complete_load(Instant::now())?;
+                }
+            }
+            Some("playback-restart") => {
+                if let Some(fade) = &mut self.fade {
+                    if fade.waiting_for_video() {
+                        fade.video_ready(Instant::now());
+                        self.loading_since = None;
+                    }
                 }
             }
             Some("property-change") => match message["name"].as_str() {
@@ -494,10 +604,20 @@ impl Session {
                         Some(Target::PauseState(self.pause_epoch)),
                     )?;
                 }
-                Some(name @ ("loop-file" | "loop-playlist" | "keep-open-pause")) => {
-                    let value = &message["data"];
-                    if !value.is_null() && value != false && value != "no" {
-                        self.send(&json!(["set_property", name, "no"]), None)?;
+                Some(name) => {
+                    if let Some((_, expected)) = MANAGED_MPV_OPTIONS
+                        .iter()
+                        .find(|(option, _)| *option == name)
+                    {
+                        let value = &message["data"];
+                        let matches = match *expected {
+                            "yes" => value == true || value == "yes",
+                            "no" => value == false || value == "no",
+                            _ => value.as_str() == Some(*expected),
+                        };
+                        if !value.is_null() && !matches {
+                            self.send(&json!(["set_property", name, expected]), None)?;
+                        }
                     }
                 }
                 _ => (),
@@ -528,12 +648,7 @@ impl Session {
             self.finished = true;
             return Ok(());
         }
-        if matches!(
-            name,
-            "playlist-next" | "playlist-prev" | "playlist-play-index"
-        ) || (matches!(name, "set" | "set_property")
-            && matches!(property, Some("playlist-pos" | "playlist-pos-1")))
-        {
+        if is_navigation_command(&client.command) {
             self.navigation.push_back(client);
             return self.navigate();
         }
@@ -633,6 +748,14 @@ impl Session {
     }
 }
 
+pub(crate) fn is_navigation_command(command: &Value) -> bool {
+    matches!(
+        command[0].as_str(),
+        Some("playlist-next" | "playlist-prev" | "playlist-play-index")
+    ) || (matches!(command[0].as_str(), Some("set" | "set_property"))
+        && matches!(command[1].as_str(), Some("playlist-pos" | "playlist-pos-1")))
+}
+
 fn parse_bool(value: &Value) -> Option<bool> {
     value.as_bool().or_else(|| match value.as_str() {
         Some("yes" | "true" | "1") => Some(true),
@@ -663,20 +786,15 @@ fn managed_command_error(command: &[Value]) -> Option<&'static str> {
     if matches!(
         name,
         "set" | "set_property" | "cycle" | "add" | "multiply" | "cycle-values"
-    ) && matches!(
-        property,
-        Some(
-            "loop-file"
-                | "loop-playlist"
-                | "shuffle"
-                | "idle"
-                | "keep-open"
-                | "keep-open-pause"
-                | "input-ipc-server"
-                | "playlist-pos"
-                | "playlist-pos-1"
-        )
-    ) {
+    ) && property.is_some_and(|property| {
+        MANAGED_MPV_OPTIONS
+            .iter()
+            .any(|(name, _)| *name == property)
+            || matches!(
+                property,
+                "input-ipc-server" | "playlist-pos" | "playlist-pos-1"
+            )
+    }) {
         return Some("playback lifecycle and looping are owned by waywe");
     }
     None
@@ -685,6 +803,33 @@ fn managed_command_error(command: &[Value]) -> Option<&'static str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn logged_command_preserves_arguments_when_copied_into_a_shell() {
+        let arguments = [
+            "",
+            "space name.mp4",
+            "it's $HOME `uname` \"quoted\"; *",
+            "中文\nvideo.mp4",
+        ];
+        let mut command = Command::new("printf");
+        command.arg("%s\\0").args(arguments);
+        let mut log = Vec::new();
+        write_command(&mut log, &command).unwrap();
+        let log = String::from_utf8(log).unwrap();
+        let shell_command = log.strip_prefix("[waywe] command: ").unwrap();
+        let output = Command::new("sh")
+            .args(["-c", shell_command])
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        let mut expected = Vec::new();
+        for argument in arguments {
+            expected.extend_from_slice(argument.as_bytes());
+            expected.push(0);
+        }
+        assert_eq!(output.stdout, expected);
+    }
 
     #[test]
     fn raw_commands_cannot_bypass_rust_playlist_ownership() {
@@ -707,11 +852,10 @@ mod tests {
         }
     }
 
-    #[test]
-    fn eof_pause_reply_cannot_pause_restarted_video() {
-        let (writer, _player) = UnixStream::pair().unwrap();
+    fn session() -> (Session, UnixStream) {
+        let (writer, player) = UnixStream::pair().unwrap();
         let (_sender, receiver) = mpsc::channel();
-        let mut session = Session {
+        let session = Session {
             items: vec!["short.mp4".into()],
             scheduler: Scheduler::new(1, None, true, true),
             writer,
@@ -727,8 +871,16 @@ mod tests {
             at_eof: false,
             replaying: false,
             loading_since: None,
+            fade_duration: Duration::ZERO,
+            fade: None,
             finished: false,
         };
+        (session, player)
+    }
+
+    #[test]
+    fn eof_pause_reply_cannot_pause_restarted_video() {
+        let (mut session, _player) = session();
         session.scheduler.file_loaded(Instant::now());
         session
             .mpv(json!({"event":"property-change","name":"eof-reached","data":true}))
@@ -745,5 +897,35 @@ mod tests {
         assert!(!session.user_paused);
         assert!(!session.playback_paused);
         assert_eq!(session.scheduler.eof(Instant::now()), Some(Action::Replay));
+    }
+
+    #[test]
+    fn video_ending_during_fade_in_replays_after_transition() {
+        let (mut session, _player) = session();
+        let now = Instant::now();
+        let mut fade = Fade::new(0, Duration::from_millis(400), now);
+        assert_eq!(
+            fade.tick(now + Duration::from_secs(1)).unwrap().load,
+            Some(0)
+        );
+        session.fade = Some(fade);
+        session.mpv(json!({"event":"file-loaded"})).unwrap();
+        session.mpv(json!({"event":"playback-restart"})).unwrap();
+        session
+            .mpv(json!({"event":"property-change","name":"eof-reached","data":true}))
+            .unwrap();
+        assert!(!session.replaying);
+        let removal = session.next_id;
+        session
+            .animate(Instant::now() + Duration::from_secs(1))
+            .unwrap();
+        assert!(session.fade.is_none());
+        assert!(session.scheduler.loading());
+        assert!(!session.replaying);
+        session
+            .mpv(json!({"request_id":removal,"error":"success"}))
+            .unwrap();
+        assert!(!session.scheduler.loading());
+        assert!(session.replaying);
     }
 }

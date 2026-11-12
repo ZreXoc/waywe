@@ -10,12 +10,26 @@ use std::{
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 
+// Wallpaper defaults. Explicit --mpv-options may override these.
+const MPV_DEFAULT_OPTIONS: &str = concat!(
+    "stop-screensaver=no ",
+    "resume-playback=no ",
+    "save-position-on-quit=no",
+);
+
 #[derive(Debug, Clone, Copy, clap::ValueEnum, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Fit {
     Contain,
     Cover,
     Stretch,
+}
+
+#[derive(Debug, Clone, Copy, clap::ValueEnum, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Transition {
+    None,
+    Fade,
 }
 
 #[derive(Debug, Default, Clone, clap::Args, Serialize, Deserialize)]
@@ -57,6 +71,12 @@ pub struct Playback {
     /// Keep the original first entry first even when shuffling (true or false)
     #[arg(long, action = clap::ArgAction::Set)]
     pub start_first: Option<bool>,
+    /// Wallpaper transition: none or fade (default: none)
+    #[arg(long, value_enum)]
+    pub transition: Option<Transition>,
+    /// Total fade-out/in duration in seconds, 0 to 10 (default: 0.4)
+    #[arg(long, value_name = "SECONDS")]
+    pub fade_duration: Option<f64>,
 }
 
 impl Playback {
@@ -74,6 +94,8 @@ impl Playback {
             change_on_end: overrides.change_on_end.or(self.change_on_end),
             change_while_paused: overrides.change_while_paused.or(self.change_while_paused),
             start_first: overrides.start_first.or(self.start_first),
+            transition: overrides.transition.or(self.transition),
+            fade_duration: overrides.fade_duration.or(self.fade_duration),
         }
     }
 
@@ -106,6 +128,12 @@ impl Playback {
                 i32::MAX
             );
         }
+        if let Some(duration) = self.fade_duration {
+            ensure!(
+                duration.is_finite() && (0.0..=10.0).contains(&duration),
+                "fade duration must be between 0 and 10 seconds"
+            );
+        }
         Ok(())
     }
 
@@ -129,7 +157,7 @@ impl Playback {
         };
         let yes_no = |value| if value { "yes" } else { "no" };
         let options = format!(
-            "resume-playback=no save-position-on-quit=no audio={} mute={} volume={} speed={} hwdec={} keepaspect={} panscan={} input-ipc-server={}",
+            "{MPV_DEFAULT_OPTIONS} audio={} mute={} volume={} speed={} hwdec={} keepaspect={} panscan={}",
             if self.mute.unwrap_or(true) {
                 "no"
             } else {
@@ -141,7 +169,6 @@ impl Playback {
             self.hwdec.as_deref().unwrap_or("auto"),
             keepaspect,
             panscan,
-            socket,
         );
         Ok((options, interval, self.auto_pause.unwrap_or(false)))
     }
@@ -379,6 +406,8 @@ mod tests {
             change_on_end: Some(true),
             change_while_paused: Some(true),
             start_first: Some(true),
+            transition: Some(Transition::Fade),
+            fade_duration: Some(0.4),
         };
         let merged = base.merged(&Playback {
             mute: Some(false),
@@ -388,6 +417,8 @@ mod tests {
             interval: Some(0),
             repeat: Some(false),
             auto_pause: Some(false),
+            transition: Some(Transition::None),
+            fade_duration: Some(0.0),
             ..Playback::default()
         });
         assert_eq!(merged.hwdec.as_deref(), Some("vaapi"));
@@ -399,6 +430,8 @@ mod tests {
         assert_eq!(merged.interval, Some(0));
         assert_eq!(merged.repeat, Some(false));
         assert_eq!(merged.auto_pause, Some(false));
+        assert!(matches!(merged.transition, Some(Transition::None)));
+        assert_eq!(merged.fade_duration, Some(0.0));
         assert_eq!(base.mute, Some(true));
         assert_eq!(base.interval, Some(30));
         let (options, interval, auto_pause) =
@@ -438,6 +471,16 @@ mod tests {
             assert!(
                 Playback {
                     speed: Some(speed),
+                    ..Playback::default()
+                }
+                .validate()
+                .is_err()
+            );
+        }
+        for duration in [f64::NAN, f64::INFINITY, -0.1, 10.1] {
+            assert!(
+                Playback {
+                    fade_duration: Some(duration),
                     ..Playback::default()
                 }
                 .validate()

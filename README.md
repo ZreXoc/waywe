@@ -37,8 +37,9 @@ Refer to native playlists by name, such as `favorites`, and WE playlists as `WE:
 
 ```sh
 waywe defaults set --hwdec auto --mute true --fit cover --interval 1800 --shuffle true
+waywe defaults set --transition fade --fade-duration 0.4
 waywe defaults                       # Show global defaults
-waywe pl set favorites --interval 600
+waywe pl set favorites --interval 600 --transition none
 waywe pl set WE:playlist1 --interval 1800 --change-on-end false
 waywe pl set WE:playlist1 --volume 30
 ```
@@ -118,10 +119,16 @@ Available on `defaults set`, `pl create/set`, `sc set`, `play`, and `apply`. Boo
 | `--change-on-end` | Switch immediately when a video ends | `true` when interval is 0, otherwise `false` |
 | `--change-while-paused` | Keep the timer running and allow switches while paused | `false` |
 | `--start-first` | Start with the original first entry when shuffling | `false` |
+| `--transition` | `none` switches directly; `fade` fades out and back in | `none` |
+| `--fade-duration` | Combined fade-out/in duration, 0–10 seconds | `0.4` |
 
 With a timer, short videos repeat until the interval expires; long videos switch at the deadline. `change-on-end=true` switches earlier when a video ends. Pausing freezes the remaining interval by default; manual navigation resets it.
 
+Fade transitions animate the opacity of a black overlay, preserving brightness, contrast, and other video settings. Each phase takes half the configured duration, with the mask held opaque while the next video loads. The next interval starts after fade-in completes; replaying the current video keeps the existing loop behavior.
+
 Use `--mpv-options 'profile=fast'` with `play` or `apply` for additional mpv rendering and audio options.
+
+Wallpaper defaults are `stop-screensaver=no`, `resume-playback=no`, and `save-position-on-quit=no`. Explicit `--mpv-options` override these defaults. waywe controls the IPC socket and session options for looping, shuffle, idle, keep-open, and startup pause.
 
 ## Configuration and logs
 
@@ -131,13 +138,19 @@ Use `--mpv-options 'profile=fast'` with `play` or `apply` for additional mpv ren
 - Relative video paths in native playlists resolve from the configuration file's directory.
 - Runtime files and logs: `$XDG_RUNTIME_DIR/waywe/`, with one `SCREEN.log` per screen.
 
+The startup output includes the log path. Its first entry records the complete, shell-quoted mpvpaper launch command:
+
+```sh
+cat "$XDG_RUNTIME_DIR/waywe/DP-2.log"
+```
+
 ## Publishing a release
 
 Push a version tag matching `Cargo.toml`:
 
 ```sh
-git tag v0.9.2
-git push origin v0.9.2
+git tag v0.10.2
+git push origin v0.10.2
 ```
 
 CI builds both architectures, then creates the GitHub Release with archives and checksums.
