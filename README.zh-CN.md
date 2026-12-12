@@ -126,7 +126,7 @@ waywe mpv -s DP-2 --json '["set_property","pause",true]'
 
 fade 通过黑色遮罩的透明度实现，既有亮度、对比度等画面设置继续生效。淡出、淡入各占配置时长的一半，加载下一段视频时保持黑场。淡入完成后开始下一项计时，同一视频循环重播沿用原有方式。
 
-`play`、`apply` 可通过 `--mpv-options 'profile=fast'` 设置额外的 mpv 渲染、音频选项。
+`play` 和 `apply` 逐屏启动，减少登录时的 GPU 争用。壁纸默认对亮度和色度使用双线性缩放，关闭 `correct-downscaling`、`linear-downscaling` 和 `sigmoid-upscaling`，细节可能略软。画质优先时可传入 `--mpv-options 'profile=high-quality'`。
 
 壁纸默认选项为 `stop-screensaver=no`、`resume-playback=no`、`save-position-on-quit=no`，可通过 `--mpv-options` 覆盖。IPC、循环、随机、idle、keep-open 和启动暂停选项由 waywe 管理。
 

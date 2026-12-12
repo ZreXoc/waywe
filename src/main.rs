@@ -621,17 +621,24 @@ fn launch(
             "ALL overlaps an active output; stop existing players first"
         );
     }
-    for (monitor, index, playback) in plans {
-        let pl = &playlists[index];
+    for (_, index, _) in &plans {
+        let pl = &playlists[*index];
         if pl.skipped > 0 {
             eprintln!(
                 "{}: skipping {} non-video or missing entries",
                 pl.name, pl.skipped
             );
         }
-        start(&root, &monitor, pl, &playback, extra)?;
     }
-    Ok(())
+    // Wait for each player's video to be ready before initializing the next GPU context.
+    let mut result = Ok(());
+    for (monitor, index, playback) in plans {
+        match start(&root, &monitor, &playlists[index], &playback, extra) {
+            Ok(msg) => println!("{msg}"),
+            Err(error) => result = result.and(Err(error)),
+        }
+    }
+    result
 }
 
 fn choose(playlists: &[Playlist]) -> Result<usize> {
@@ -909,8 +916,9 @@ fn start(
     pl: &Playlist,
     playback: &Playback,
     extra: Option<&str>,
-) -> Result<()> {
-    playback.options(&socket(root, monitor))?;
+) -> Result<String> {
+    let sock_path = socket(root, monitor);
+    playback.options(&sock_path)?;
     stop(root, monitor)?;
     let spec_path = root.join(format!("{monitor}.session.json"));
     let mut spec_file = File::create(&spec_path)?;
@@ -979,13 +987,12 @@ fn start(
         }
         thread::sleep(Duration::from_millis(100));
     }
-    println!(
+    Ok(format!(
         "{monitor}: started {} (manager pid {}, log {})",
         pl.name,
         child.id(),
         log_path.display()
-    );
-    Ok(())
+    ))
 }
 
 #[cfg(test)]

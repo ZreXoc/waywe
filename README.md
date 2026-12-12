@@ -126,7 +126,7 @@ With a timer, short videos repeat until the interval expires; long videos switch
 
 Fade transitions animate the opacity of a black overlay, preserving brightness, contrast, and other video settings. Each phase takes half the configured duration, with the mask held opaque while the next video loads. The next interval starts after fade-in completes; replaying the current video keeps the existing loop behavior.
 
-Use `--mpv-options 'profile=fast'` with `play` or `apply` for additional mpv rendering and audio options.
+`play` and `apply` start screens one at a time to reduce GPU contention at login. Wallpapers use bilinear luma and chroma scaling with `correct-downscaling`, `linear-downscaling`, and `sigmoid-upscaling` disabled. This can soften fine details. To favor quality, pass `--mpv-options 'profile=high-quality'`.
 
 Wallpaper defaults are `stop-screensaver=no`, `resume-playback=no`, and `save-position-on-quit=no`. Explicit `--mpv-options` override these defaults. waywe controls the IPC socket and session options for looping, shuffle, idle, keep-open, and startup pause.
 

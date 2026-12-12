@@ -14,6 +14,9 @@ use serde::{Deserialize, Serialize};
 const MPV_DEFAULT_OPTIONS: &str = concat!(
     "stop-screensaver=no ",
     "resume-playback=no ",
+    // Keep wallpaper scaling single-pass even when mpv defaults to high quality.
+    "scale=bilinear dscale=bilinear cscale=bilinear ",
+    "correct-downscaling=no linear-downscaling=no sigmoid-upscaling=no ",
     "save-position-on-quit=no",
 );
 
